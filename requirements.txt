@@ -5,3 +5,4 @@ opentelemetry-api
 bcrypt
 reportlab
 requests
+boto3
