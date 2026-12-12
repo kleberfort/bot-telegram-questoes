@@ -1,19 +1,28 @@
 
+
 import os
 import logging
-import mimetypes
+from pathlib import Path
 from uuid import uuid4
 
 import boto3
+from dotenv import load_dotenv
 from botocore.config import Config
 from botocore.exceptions import ClientError, BotoCoreError
-from dotenv import load_dotenv
 
-# Carregar variáveis do arquivo .env
-load_dotenv()
 
+# ============================================================
+# CARREGAR VARIÁVEIS DE AMBIENTE
+# ============================================================
+
+BASE_DIR = Path(__file__).resolve().parent
+
+# Carrega o .env localizado na raiz do projeto.
+# No Render, utiliza as variáveis configuradas no ambiente.
+load_dotenv(BASE_DIR / ".env")
 
 logger = logging.getLogger(__name__)
+
 
 # ============================================================
 # CONFIGURAÇÕES DO CLOUDFLARE R2
@@ -47,8 +56,9 @@ def validar_configuracao_r2():
     }
 
     ausentes = [
-        nome for nome, valor in variaveis.items()
-        if not valor
+        nome
+        for nome, valor in variaveis.items()
+        if not valor or not valor.strip()
     ]
 
     if ausentes:
@@ -96,7 +106,7 @@ def testar_conexao_r2():
 
         cliente = obter_cliente_r2()
 
-        resposta = cliente.list_objects_v2(
+        cliente.list_objects_v2(
             Bucket=R2_BUCKET_NAME,
             MaxKeys=1,
         )
@@ -123,6 +133,26 @@ def testar_conexao_r2():
 
 
 # ============================================================
+# VALIDAR IDENTIFICAÇÃO DO ARQUIVO
+# ============================================================
+
+def validar_identificacao(login_user, questao_id):
+
+    if not isinstance(login_user, str) or not login_user.strip():
+        raise ValueError("Login do usuário inválido.")
+
+    if not isinstance(questao_id, str) or not questao_id.strip():
+        raise ValueError("ID da questão inválido.")
+
+    # Impede que identificadores alterem a estrutura
+    # de diretórios dentro do bucket.
+    for valor in (login_user, questao_id):
+
+        if valor in {".", ".."} or "/" in valor or "\\" in valor:
+            raise ValueError("Identificador inválido.")
+
+
+# ============================================================
 # ENVIAR IMAGEM PARA O R2
 # ============================================================
 
@@ -132,6 +162,7 @@ def enviar_imagem_r2(
     questao_id,
     content_type,
 ):
+
     if not isinstance(conteudo, bytes):
         raise ValueError("O conteúdo da imagem deve ser bytes.")
 
@@ -139,13 +170,17 @@ def enviar_imagem_r2(
         raise ValueError("A imagem está vazia.")
 
     if len(conteudo) > LIMITE_IMAGEM_BYTES:
-        raise ValueError("A imagem ultrapassa o limite de 5 MB.")
+        raise ValueError(
+            "A imagem ultrapassa o limite de 5 MB."
+        )
 
     if content_type not in EXTENSOES_PERMITIDAS:
-        raise ValueError("Formato de imagem não permitido.")
+        raise ValueError(
+            "Formato não permitido. "
+            "Utilize JPEG, PNG ou WebP."
+        )
 
-    if not login_user or not questao_id:
-        raise ValueError("Usuário e questão são obrigatórios.")
+    validar_identificacao(login_user, questao_id)
 
     extensao = EXTENSOES_PERMITIDAS[content_type]
 
@@ -180,7 +215,7 @@ def enviar_imagem_r2(
 
 def obter_imagem_r2(chave):
 
-    if not chave:
+    if not isinstance(chave, str) or not chave.strip():
         raise ValueError("A chave da imagem é obrigatória.")
 
     cliente = obter_cliente_r2()
@@ -190,7 +225,12 @@ def obter_imagem_r2(chave):
         Key=chave,
     )
 
-    return resposta["Body"].read()
+    try:
+        conteudo = resposta["Body"].read()
+    finally:
+        resposta["Body"].close()
+
+    return conteudo
 
 
 # ============================================================
@@ -199,7 +239,7 @@ def obter_imagem_r2(chave):
 
 def excluir_imagem_r2(chave):
 
-    if not chave:
+    if not isinstance(chave, str) or not chave.strip():
         raise ValueError("A chave da imagem é obrigatória.")
 
     cliente = obter_cliente_r2()
@@ -209,6 +249,9 @@ def excluir_imagem_r2(chave):
         Key=chave,
     )
 
-    logger.info("Imagem excluída do R2.")
+    logger.info(
+        "Imagem excluída do R2: %s",
+        chave,
+    )
 
     return True
