@@ -1,6 +1,6 @@
-
 import asyncio
 import logging
+from io import BytesIO
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import ConversationHandler
@@ -17,10 +17,19 @@ from repositorio import (
     salvar_comentario_personalizado,
     obter_comentario_personalizado,
     salvar_desempenho,
+    salvar_imagem_personalizada,
+    obter_imagem_personalizada,
+)
+
+from armazenamento_r2 import (
+    enviar_imagem_r2,
+    obter_imagem_r2,
+    excluir_imagem_r2,
 )
 
 
 AGUARDANDO_COMENTARIO = 1
+AGUARDANDO_IMAGEM = 2
 
 
 # ============================================================
@@ -713,13 +722,26 @@ async def responder(update, context):
     # CRIAR BOTÕES DE NAVEGAÇÃO
     # --------------------------------------------------------
 
-    botoes = InlineKeyboardMarkup([
+    # Monta os botões de acordo com o estado de autenticação.
+    linhas_botoes = [
         [
             InlineKeyboardButton(
                 "✏️ Editar meu comentário",
                 callback_data="editar_comentario",
             )
-        ],
+        ]
+    ]
+
+    # A imagem personalizada é exclusiva de usuários autenticados.
+    if login_user:
+        linhas_botoes.append([
+            InlineKeyboardButton(
+                "🖼️ Adicionar/alterar minha imagem",
+                callback_data="imagem:adicionar",
+            )
+        ])
+
+    linhas_botoes.extend([
         [
             InlineKeyboardButton(
                 "➡️ Próxima questão",
@@ -734,11 +756,42 @@ async def responder(update, context):
         ],
     ])
 
+    botoes = InlineKeyboardMarkup(linhas_botoes)
+
     # Exibe o resultado e as opções de navegação.
     await consulta.message.reply_text(
         texto,
         reply_markup=botoes,
     )
+
+    # Recupera e apresenta a imagem privada deste usuário, se existir.
+    if login_user:
+        try:
+            chave_imagem = await asyncio.to_thread(
+                obter_imagem_personalizada,
+                login_user,
+                str(questao["_id"]),
+            )
+
+            if chave_imagem:
+                conteudo_imagem = await asyncio.to_thread(
+                    obter_imagem_r2,
+                    chave_imagem,
+                )
+
+                arquivo_imagem = BytesIO(conteudo_imagem)
+                arquivo_imagem.name = "minha_imagem_questao.jpg"
+
+                await consulta.message.reply_photo(
+                    photo=arquivo_imagem,
+                    caption="🖼️ Sua imagem de apoio para esta questão.",
+                )
+
+        except Exception:
+            logging.exception(
+                "Erro ao recuperar imagem personalizada da questão %s",
+                questao.get("_id"),
+            )
 
 
 # ============================================================
@@ -1387,3 +1440,192 @@ async def descartar_salvamento_desempenho(update, context):
         "Você pode continuar seus estudos pelo menu inicial.",
         reply_markup=montar_teclado_voltar_inicio(),
     )
+
+# ============================================================
+# IMAGEM PERSONALIZADA DA QUESTÃO — INICIAR ENVIO
+# ============================================================
+
+async def iniciar_adicao_imagem(update, context):
+    """Solicita ao usuário uma imagem pessoal para a questão atual."""
+
+    consulta = update.callback_query
+    await consulta.answer()
+
+    usuario = context.user_data.get("usuario", {})
+    login_user = usuario.get("login")
+    login_questao = context.user_data.get("questao_login_user")
+    id_questao = context.user_data.get("questao_atual_id")
+
+    if not login_user:
+        await consulta.message.reply_text(
+            "⚠️ Faça login para adicionar uma imagem personalizada."
+        )
+        return ConversationHandler.END
+
+    if not id_questao or not login_questao or login_user != login_questao:
+        await consulta.message.reply_text(
+            "Não foi possível confirmar a questão e o usuário. "
+            "Abra a questão novamente e tente adicionar a imagem."
+        )
+        return ConversationHandler.END
+
+    context.user_data["imagem_login_user"] = login_user
+    context.user_data["imagem_questao_id"] = id_questao
+
+    await consulta.message.reply_text(
+        "🖼️ ADICIONAR IMAGEM À QUESTÃO\n\n"
+        "Envie agora a imagem que deseja guardar para esta questão.\n\n"
+        "A imagem ficará privada e será exibida somente na sua conta.\n"
+        "Formatos aceitos pelo Telegram: JPEG. Limite: 5 MB.\n\n"
+        "Para cancelar, envie /cancelar."
+    )
+
+    return AGUARDANDO_IMAGEM
+
+
+# ============================================================
+# IMAGEM PERSONALIZADA DA QUESTÃO — RECEBER E SALVAR
+# ============================================================
+
+async def receber_imagem_personalizada(update, context):
+    """Recebe a foto do Telegram, envia ao R2 e salva a chave no MongoDB."""
+
+    mensagem = update.effective_message
+
+    if not mensagem or not mensagem.photo:
+        await update.effective_message.reply_text(
+            "Envie a imagem como foto pelo Telegram. Para cancelar, use /cancelar."
+        )
+        return AGUARDANDO_IMAGEM
+
+    usuario = context.user_data.get("usuario", {})
+    login_user = usuario.get("login")
+    login_salvo = context.user_data.get("imagem_login_user")
+    id_questao = context.user_data.get("imagem_questao_id")
+
+    # Impede que a imagem seja gravada em outra conta após uma troca de sessão.
+    if not login_user or login_user != login_salvo or not id_questao:
+        await mensagem.reply_text(
+            "Sua sessão ou a questão não foi identificada. "
+            "Inicie novamente a partir da questão e tente outra vez."
+        )
+        context.user_data.pop("imagem_login_user", None)
+        context.user_data.pop("imagem_questao_id", None)
+        return ConversationHandler.END
+
+    chave_nova = None
+
+    try:
+        # O Telegram disponibiliza diferentes tamanhos; usamos a maior foto.
+        foto = mensagem.photo[-1]
+        arquivo_telegram = await foto.get_file()
+        conteudo = bytes(await arquivo_telegram.download_as_bytearray())
+
+        limite_bytes = 5 * 1024 * 1024
+
+        if not conteudo:
+            await mensagem.reply_text(
+                "A imagem recebida está vazia. Envie outra imagem."
+            )
+            return AGUARDANDO_IMAGEM
+
+        if len(conteudo) > limite_bytes:
+            await mensagem.reply_text(
+                "A imagem ultrapassa o limite de 5 MB. "
+                "Envie uma imagem menor."
+            )
+            return AGUARDANDO_IMAGEM
+
+        # Fotos enviadas como foto pelo Telegram são recebidas em JPEG.
+        chave_nova = await asyncio.to_thread(
+            enviar_imagem_r2,
+            conteudo,
+            login_user,
+            id_questao,
+            "image/jpeg",
+        )
+
+        # A função do repositório retorna a chave anterior, se houver.
+        chave_anterior = await asyncio.to_thread(
+            salvar_imagem_personalizada,
+            login_user,
+            id_questao,
+            chave_nova,
+        )
+
+        # Depois de atualizar o MongoDB, remove a imagem antiga do R2.
+        if chave_anterior and chave_anterior != chave_nova:
+            try:
+                await asyncio.to_thread(
+                    excluir_imagem_r2,
+                    chave_anterior,
+                )
+            except Exception:
+                logging.exception(
+                    "Não foi possível excluir a imagem anterior do R2: %s",
+                    chave_anterior,
+                )
+
+        arquivo_preview = BytesIO(conteudo)
+        arquivo_preview.name = "imagem_personalizada.jpg"
+
+        await mensagem.reply_text(
+            "✅ IMAGEM SALVA COM SUCESSO!\n\n"
+            "Ela ficará vinculada somente à sua conta e a esta questão."
+        )
+
+        await mensagem.reply_photo(
+            photo=arquivo_preview,
+            caption="🖼️ Pré-visualização da sua imagem personalizada.",
+        )
+
+        context.user_data.pop("imagem_login_user", None)
+        context.user_data.pop("imagem_questao_id", None)
+
+        return ConversationHandler.END
+
+    except Exception:
+        logging.exception(
+            "Erro ao salvar imagem personalizada. Login: %s | Questão: %s",
+            login_user,
+            id_questao,
+        )
+
+        # Se o envio ao R2 ocorreu, mas o salvamento no MongoDB falhou,
+        # remove o arquivo novo para evitar arquivo órfão.
+        if chave_nova:
+            try:
+                await asyncio.to_thread(
+                    excluir_imagem_r2,
+                    chave_nova,
+                )
+            except Exception:
+                logging.exception(
+                    "Não foi possível limpar a imagem enviada ao R2: %s",
+                    chave_nova,
+                )
+
+        await mensagem.reply_text(
+            "❌ Não foi possível salvar sua imagem.\n\n"
+            "Tente novamente. Se o erro persistir, verifique os registros do bot."
+        )
+
+        return AGUARDANDO_IMAGEM
+
+
+# ============================================================
+# IMAGEM PERSONALIZADA DA QUESTÃO — CANCELAR
+# ============================================================
+
+async def cancelar_adicao_imagem(update, context):
+    """Cancela o envio de imagem personalizada."""
+
+    context.user_data.pop("imagem_login_user", None)
+    context.user_data.pop("imagem_questao_id", None)
+
+    await update.effective_message.reply_text(
+        "Envio da imagem cancelado."
+    )
+
+    return ConversationHandler.END
+

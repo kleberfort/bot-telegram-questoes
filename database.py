@@ -37,6 +37,9 @@ colecao_comentarios = banco["comentarios_usuarios"]
 # Vínculos entre usuários e questões
 colecao_questoes_usuarios = banco["questoes_usuarios"]
 
+# Imagens personalizadas dos usuários
+colecao_imagens = banco["imagens_usuarios"]
+
 # Histórico de desempenho
 colecao_desempenho = banco["desempenho_usuarios"]
 

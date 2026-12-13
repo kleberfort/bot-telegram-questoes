@@ -3,7 +3,8 @@ from database import (
     colecao_comentarios,
     colecao_questoes_usuarios,
     colecao_desempenho,
-    colecao_cronogramas
+    colecao_cronogramas,
+    colecao_imagens
 )
 
 from bson import ObjectId
@@ -1446,3 +1447,86 @@ def listar_semanas_cronograma(login_user):
         for item in semanas
         if item.get("semana_inicio")
     ]
+
+
+
+# ============================================================
+# SALVAR IMAGEM PERSONALIZADA DA QUESTÃO
+# ============================================================
+
+def salvar_imagem_personalizada(
+    login_user,
+    id_questao,
+    imagem_chave
+):
+
+    if not login_user or not id_questao or not imagem_chave:
+        raise ValueError("Dados da imagem incompletos.")
+
+    questao_id = ObjectId(id_questao)
+
+    # Confirma que a questão existe.
+    questao = colecao.find_one(
+        {"_id": questao_id},
+        {"_id": 1}
+    )
+
+    if not questao:
+        return None
+
+    filtro = {
+        "login_user": login_user,
+        "questao_id": questao_id
+    }
+
+    # Recupera a referência anterior, caso exista.
+    anterior = colecao_imagens.find_one(
+        filtro,
+        {"imagem_chave": 1}
+    )
+
+    # Salva ou substitui a referência.
+    colecao_imagens.update_one(
+        filtro,
+        {
+            "$set": {
+                "imagem_chave": imagem_chave,
+                "atualizado_em": datetime.now(timezone.utc)
+            }
+        },
+        upsert=True
+    )
+
+    if anterior:
+        return anterior.get("imagem_chave")
+
+    return None
+
+
+# ============================================================
+# OBTER IMAGEM PERSONALIZADA DA QUESTÃO
+# ============================================================
+
+def obter_imagem_personalizada(
+    login_user,
+    id_questao
+):
+
+    if not login_user or not id_questao:
+        return None
+
+    imagem = colecao_imagens.find_one(
+        {
+            "login_user": login_user,
+            "questao_id": ObjectId(id_questao)
+        },
+        {
+            "_id": 0,
+            "imagem_chave": 1
+        }
+    )
+
+    if imagem:
+        return imagem.get("imagem_chave")
+
+    return None
